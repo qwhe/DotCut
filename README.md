@@ -9,6 +9,8 @@
 **macOS 14+ · Apple 芯片 · 中文界面 · MIT**
 SwiftUI 原生应用。视频分析和文字识别在 Mac 上完成，无需账号、无需上传原片。
 
+[Dot Cut 的爱发电主页](https://ifdian.net/a/qwhe123)（创作者 qwhe）。赞助完全自愿，所有功能均可免费使用。
+
 ## 第一次打开
 
 1. 安装 [FFmpeg](https://ffmpeg.org/)。已有 [Homebrew](https://brew.sh/) 的用户在终端运行 `brew install ffmpeg`，其中包含 ffprobe。Dot Cut 在 `/opt/homebrew/bin`、`/usr/local/bin` 和 `/usr/bin` 查找这两个工具。
