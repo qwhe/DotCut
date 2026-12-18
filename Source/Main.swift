@@ -1,4 +1,5 @@
 import AVKit
+import CoreImage
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -312,11 +313,18 @@ struct MainView: View {
   @AppStorage("exportCover") var jpg = false
   @State private var info = false
   @State private var historyOpen = false
+  @State private var aboutOpen = false
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 12) {
-        VictoryMark().frame(width: 34, height: 34).accessibilityHidden(true)
-        Text("Dot Cut").font(.system(size: 21, weight: .bold, design: .rounded))
+        Button {
+          aboutOpen = true
+        } label: {
+          HStack(spacing: 11) {
+            VictoryMark().frame(width: 34, height: 34).accessibilityHidden(true)
+            Text("Dot Cut").font(.system(size: 21, weight: .bold, design: .rounded))
+          }.contentShape(Rectangle())
+        }.buttonStyle(.plain).help("关于 Dot Cut").accessibilityLabel("关于 Dot Cut")
         Spacer()
         if s.source != nil {
           Button {
@@ -448,6 +456,8 @@ struct MainView: View {
     .sheet(isPresented: Binding(get: { !s.pending.isEmpty }, set: { if !$0 { s.pending = [] } })) {
       ImportChoice(s: s)
     }
+    .onReceive(NotificationCenter.default.publisher(for: .showDotAbout)) { _ in aboutOpen = true }
+    .sheet(isPresented: $aboutOpen) { AboutDotCut() }
     .sheet(isPresented: $historyOpen) { if let d = s.source { VersionsView(s: s, doc: d) } }
     .sheet(isPresented: $info) {
       VStack(alignment: .leading, spacing: 16) {
@@ -470,10 +480,156 @@ final class Delegate: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ n: Notification) { NSApp.activate(ignoringOtherApps: true) }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
+extension Notification.Name {
+  fileprivate static let showDotAbout = Notification.Name("DotCut.showAbout")
+}
+
+private struct AboutDotCut: View {
+  @Environment(\.dismiss) private var dismiss
+  @State private var copied = false
+  @State private var showSupport = false
+  private let project = URL(string: "https://github.com/qwhe/DotCut")!
+  private var version: String {
+    let info = Bundle.main.infoDictionary ?? [:]
+    let release = info["CFBundleShortVersionString"] as? String ?? "—"
+    let build = info["CFBundleVersion"] as? String ?? "—"
+    return "v" + release + " (" + build + ")"
+  }
+  private var support: URL? {
+    guard let value = Bundle.main.object(forInfoDictionaryKey: "DotCutSupportURL") as? String,
+      let url = URL(string: value), url.scheme == "https", url.host == "afdian.com",
+      url.user == nil,
+      nil == url.password, url.port == nil, url.query == nil, url.fragment == nil,
+      url.path.hasPrefix("/a/"), url.path.count > 3
+    else { return nil }
+    return url
+  }
+  private func code(_ link: URL) -> NSImage? {
+    guard let generator = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+    generator.setValue(Data(link.absoluteString.utf8), forKey: "inputMessage")
+    generator.setValue("M", forKey: "inputCorrectionLevel")
+    guard let pixels = generator.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)),
+      let bitmap = CIContext().createCGImage(pixels, from: pixels.extent)
+    else { return nil }
+    return NSImage(cgImage: bitmap, size: NSSize(width: 156, height: 156))
+  }
+  private func nav(_ title: String, _ icon: String, _ suffix: String) -> some View {
+    Link(destination: suffix.isEmpty ? project : project.appendingPathComponent(suffix)) {
+      HStack(spacing: 6) {
+        Image(systemName: icon).foregroundStyle(mint)
+        Text(title)
+        Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
+          .foregroundStyle(faint)
+      }.frame(maxWidth: .infinity).frame(height: 36).background(
+        Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 9))
+    }.buttonStyle(.plain)
+  }
+  private func drawTrack(_ ctx: CGContext, _ size: CGSize) {
+    let step: CGFloat = size.width / 72.0
+    let start: CGFloat = step * 16.0
+    let end: CGFloat = step * 57.0
+    ctx.setFillColor(DotSymbol.color(0x93F4CD, 0.09))
+    ctx.fill(CGRect(x: start, y: 0, width: end - start, height: size.height))
+    for i in 0..<72 {
+      let t = Double(i)
+      let x: CGFloat = (CGFloat(i) + 0.5) * step
+      let wave: Double = sin(t * 0.2) * cos(t * 0.09)
+      let height: CGFloat = 3.0 + CGFloat(abs(wave + 0.45 * sin(t * 0.87))) * 15.0
+      let box = CGRect(x: x - 1.25, y: (size.height - height) / 2, width: 2.5, height: height)
+      ctx.setFillColor(
+        x > start && x < end ? DotSymbol.color(0x93F4CD) : DotSymbol.color(0xffffff, 0.22))
+      ctx.addPath(CGPath(roundedRect: box, cornerWidth: 1.25, cornerHeight: 1.25, transform: nil))
+      ctx.fillPath()
+    }
+    ctx.setFillColor(DotSymbol.color(0x93F4CD))
+    for x in [start, end] { ctx.fill(CGRect(x: x - 1.5, y: 0, width: 3, height: size.height)) }
+  }
+  private var track: some View {
+    Canvas { context, size in context.withCGContext { cg in drawTrack(cg, size) } }.frame(
+      height: 32
+    ).accessibilityHidden(true)
+  }
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack {
+        Text("关于 Dot Cut").font(.system(size: 13, weight: .medium)).foregroundStyle(faint)
+        Spacer()
+        Button {
+          dismiss()
+        } label: {
+          Image(systemName: "xmark.circle.fill").font(.system(size: 19)).foregroundStyle(faint)
+        }.buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityLabel("关闭")
+      }
+      VictoryMark().frame(width: 78, height: 78).padding(.top, 2).accessibilityHidden(true)
+      Text("Dot Cut").font(.system(size: 34, weight: .bold, design: .rounded)).padding(.top, 7)
+      Button {
+        NSPasteboard.general.clearContents()
+        copied = NSPasteboard.general.setString("Dot Cut " + version, forType: .string)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+      } label: {
+        HStack(spacing: 5) {
+          Text(copied ? "版本号已复制" : version).monospacedDigit()
+          Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 10))
+        }.font(.system(size: 12)).foregroundStyle(copied ? mint : faint)
+      }.buttonStyle(.plain).help("复制版本号").padding(.top, 3)
+      Text("长视频里，留下你喜欢的那几段。").font(.system(size: 16, weight: .medium)).padding(.top, 17)
+      track.padding(.vertical, 18)
+      HStack(spacing: 8) {
+        nav("GitHub", "chevron.left.forwardslash.chevron.right", "")
+        nav("查看更新", "arrow.down.circle", "releases/latest")
+        nav("反馈问题", "bubble.left", "issues/new/choose")
+      }.font(.system(size: 12, weight: .medium))
+      if let url = support {
+        Button {
+          showSupport = true
+        } label: {
+          Label("请我喝杯咖啡", systemImage: "cup.and.saucer.fill")
+        }.buttonStyle(Pill(primary: true)).padding(.top, 18)
+          .popover(isPresented: $showSupport) {
+            VStack(spacing: 12) {
+              Text("谢谢你支持 Dot Cut").font(.headline)
+              if let qr = code(url) {
+                Image(nsImage: qr).interpolation(.none).resizable().frame(width: 156, height: 156)
+                  .padding(14).background(Color.white, in: RoundedRectangle(cornerRadius: 9))
+                  .accessibilityLabel("爱发电赞助主页二维码")
+              }
+              Link("打开爱发电主页 ↗", destination: url).foregroundStyle(mint)
+              Text("赞助完全自愿，不影响任何功能。").foregroundStyle(faint).font(.caption)
+            }.padding(22).preferredColorScheme(.dark)
+          }
+      } else {
+        Link(destination: project) { Label("喜欢 Dot Cut？去 GitHub 点颗星", systemImage: "star") }
+          .buttonStyle(.plain).foregroundStyle(mint).padding(.top, 19).font(
+            .system(size: 13, weight: .medium))
+      }
+      Divider().padding(.vertical, 17)
+      Text("视频在这台 Mac 上处理，原片不会上传。").foregroundStyle(faint).font(.system(size: 12))
+      HStack(spacing: 7) {
+        Text("© 2026 qwhe")
+        Text("·")
+        Link("MIT License", destination: project.appendingPathComponent("blob/main/LICENSE"))
+          .buttonStyle(.plain)
+        Text("·")
+        Text("FFmpeg")
+      }.font(.system(size: 11)).foregroundStyle(faint).padding(.top, 6)
+    }.padding(.horizontal, 26).padding(.top, 19).padding(.bottom, 22).frame(width: 450)
+      .background(
+        RadialGradient(
+          colors: [Color(red: 0.09, green: 0.18, blue: 0.16), canvas], center: .top, startRadius: 0,
+          endRadius: 240)
+      )
+      .preferredColorScheme(.dark)
+  }
+}
 @main struct DotCut: App {
   @NSApplicationDelegateAdaptor(Delegate.self) var delegate
   var body: some Scene {
     Window("Dot Cut", id: "studio") { MainView() }.defaultSize(width: 1140, height: 790)
       .windowResizability(.contentMinSize)
+      .commands {
+        CommandGroup(replacing: .appInfo) {
+          Button("关于 Dot Cut") { NotificationCenter.default.post(name: .showDotAbout, object: nil) }
+        }
+      }
   }
 }
