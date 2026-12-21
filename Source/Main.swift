@@ -497,10 +497,10 @@ private struct AboutDotCut: View {
   }
   private var support: URL? {
     guard let value = Bundle.main.object(forInfoDictionaryKey: "DotCutSupportURL") as? String,
-      let url = URL(string: value), url.scheme == "https", url.host == "afdian.com",
-      url.user == nil,
+      let url = URL(string: value), url.scheme == "https", let host = url.host,
+      ["ifdian.net", "afdian.com"].contains(host), url.user == nil,
       nil == url.password, url.port == nil, url.query == nil, url.fragment == nil,
-      url.path.hasPrefix("/a/"), url.path.count > 3
+      url.path.range(of: #"\A/a/[A-Za-z0-9_-]{1,64}\z"#, options: .regularExpression) != nil
     else { return nil }
     return url
   }
@@ -594,7 +594,8 @@ private struct AboutDotCut: View {
                   .accessibilityLabel("爱发电赞助主页二维码")
               }
               Link("打开爱发电主页 ↗", destination: url).foregroundStyle(mint)
-              Text("赞助完全自愿，不影响任何功能。").foregroundStyle(faint).font(.caption)
+              Text("5 元/月，可只支持一个月。").font(.callout)
+              Text("自愿赞助，所有功能均可免费使用。").foregroundStyle(faint).font(.caption)
             }.padding(22).preferredColorScheme(.dark)
           }
       } else {

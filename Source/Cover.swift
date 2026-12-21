@@ -43,7 +43,8 @@ private struct CoverMetric {
         edges += abs(v - Int(gray[i - 1])) + abs(v - Int(gray[i - 80]))
       }
     }
-    let stage = StageSignal(bytes).card
+    let signal = StageSignal(bytes)
+    let stage = signal.card || signal.slate
     dark = black > 3100 && centre > 16 && centre * 10 >= bright * 9
     card = stage || dark
     let peak = stage ? 160.0 : (dark ? 145.0 : 0)

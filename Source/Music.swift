@@ -292,16 +292,19 @@ extension Job {
   {
     var used = 0.0
     let concerts = try performances(d) { p, msg in
-      used = p < 0.30 ? p * 0.60 : 0.18 + (p - 0.30) * 0.93
+      used = p < 0.30 ? p * 0.60 : 0.18 + (p - 0.30) * 0.48
       update(used, msg)
     }
-    if !concerts.isEmpty {
+    // A theme song and closing credits alone are not evidence of a concert.
+    let middle = (d.duration * 0.15)..<(d.duration * 0.85)
+    let interior = concerts.contains { $0.b > middle.lowerBound && $0.a < middle.upperBound }
+    if interior {
       update(1, "正在整理演出片段")
       return concerts
     }
     let from = used
     update(from, "正在扫描片头和转场")
-    return try scan(d, dir) { p in
+    return try scan(d, dir, musicFallback: concerts) { p in
       update(
         from + (1 - from) * p,
         p >= 0.95

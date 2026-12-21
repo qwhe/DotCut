@@ -325,7 +325,7 @@ struct Controls: View {
             Button(s.looping && s.playing ? "停止试看" : "试看这段") {
               if s.looping && s.playing { s.stop() } else { s.preview() }
             }
-            Button("看结尾") { s.preview(true) }
+            Button("看结尾") { s.preview(true) }.help("从片段结束前 10 秒开始试看")
             Menu {
               Button("恢复自动封面") { s.setCover(nil) }
               Button("找相似开头") { s.learn() }

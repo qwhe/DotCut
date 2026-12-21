@@ -181,7 +181,7 @@ final class Studio: ObservableObject {
     let id = c.id
     let token = request
     player.seek(
-      to: CMTime(seconds: tail ? max(c.a, c.b - 5) : c.a, preferredTimescale: 90000),
+      to: CMTime(seconds: tail ? max(c.a, c.b - 10) : c.a, preferredTimescale: 90000),
       toleranceBefore: .zero, toleranceAfter: .zero
     ) { [weak self] done in
       DispatchQueue.main.async {
@@ -550,6 +550,7 @@ final class Studio: ObservableObject {
       var added = [Doc]()
       var errors = [String]()
       var found = 0
+      var replaced = false
       for (n, url) in list.enumerated() {
         if worker.stopped { break }
         let name = (list.count > 1 ? "\(n+1) / \(list.count)   ·   " : "") + url.lastPathComponent
@@ -586,6 +587,14 @@ final class Studio: ObservableObject {
             if d.duration > 12 {
               fresh = try worker.autoCuts(d, dir) { p, msg in update(0.045 + p * 0.945, msg) }
             }
+            // Retire superseded automatic guesses only after a successful scan.
+            // Manual cuts, custom names and covers remain. store() archives the old list.
+            if fresh.contains(where: { $0.note == Cut.stagedNote }),
+              d.cuts.contains(where: { $0.oldAutomaticRange })
+            {
+              d.cuts.removeAll { $0.oldAutomaticRange }
+              replaced = true
+            }
             found += fresh.count
             for c in fresh
             where !d.cuts.contains(where: { abs($0.a - c.a) < 1 && abs($0.b - c.b) < 2 }) {
@@ -605,6 +614,7 @@ final class Studio: ObservableObject {
       let result = added
       let err = errors
       let total = found
+      let updated = replaced
       DispatchQueue.main.async {
         self.busy = false
         self.scanning = false
@@ -633,6 +643,8 @@ final class Studio: ObservableObject {
           self.status = "没有导入视频"
         } else if rescan {
           self.status = total > 0 ? "重新扫描完成 · 按 ⌘Z 恢复之前的片段" : "未找到新片段，原有剪辑已保留"
+        } else if updated {
+          self.status = "已更新自动分段 · 旧记录可在「历史版本」恢复"
         } else if automatic {
           self.status = total > 0 ? "找到 \(total) 个候选片段 · 试看后勾选导出" : "没有找到可靠的分段，可以直接手剪"
         } else {

@@ -18,6 +18,13 @@ struct Cut: Identifiable, Codable {
   var named: Bool?
   var userCover: Bool?
   var initialStart: Double?
+  static let stagedNote = "落幕切点 · 待确认"
+  var oldAutomaticRange: Bool {
+    guard named != true, userCover != true, omit.isEmpty, initialStart == nil || initialStart == a
+    else { return false }
+    return ["需确认结尾", "疑似快剪 / 预告", "待复核", "标题卡与落幕 · 待确认", "请核对开头", "请核对结尾", "音乐与画面 · 待确认"].contains(
+      note)
+  }
   var displayName: String { [name, artist ?? ""].filter { !$0.isEmpty }.joined(separator: " - ") }
   var duration: Double { b - a - omit.reduce(0) { $0 + $1.b - $1.a } }
   var valid: Bool {
@@ -165,7 +172,9 @@ final class Reader {
   }
 }
 extension Job {
-  func scan(_ doc: Doc, _ dir: URL, progress: @escaping (Double) -> Void) throws -> [Cut] {
+  func scan(_ doc: Doc, _ dir: URL, musicFallback: [Cut] = [], progress: @escaping (Double) -> Void)
+    throws -> [Cut]
+  {
     let reader = Reader()
     var buffer = Data()
     _ = try run(
@@ -185,6 +194,11 @@ extension Job {
       }
     }
     guard Double(reader.count) > doc.duration * 0.95 else { throw Issue("未能扫描到片尾，可以手动标记范围。") }
+    // Structured full-frame cards take priority over promos in the credits.
+    if let pairs = reader.stagedPerformances() {
+      return try stageCuts(doc, pairs, progress, structured: true)
+    }
+    if !musicFallback.isEmpty { return musicFallback }
     let matches = reader.stageRanges()
     if !matches.isEmpty { return try stageCuts(doc, matches, progress) }
     return []
@@ -451,12 +465,18 @@ extension Job {
 // different layouts. Use the sequence, not the printed name, to reject teasers.
 struct StageSignal {
   let card, wide, curtain, closing, fadeIn: Bool
+  let slate, slateMotion, finale, credit, blackout, framed: Bool
   init(_ rgb: UnsafeBufferPointer<UInt8>) {
     var lettering = 0
     var panel = 0
     var sides = 0
     var warm = 0
     var cool = 0
+    var red = 0
+    var backdrop = 0
+    var header = 0
+    var border = 0
+    var light = 0
     for y in 0..<40 {
       for x in 0..<80 {
         let p = (y * 80 + x) * 3
@@ -466,14 +486,29 @@ struct StageSignal {
         if y >= 2 && y < 38 && (x < 15 || x >= 65) && r + g + b < 142 { sides += 1 }
         let yellow = r > 145 && g > 80 && 100 * g > 32 * r && b < 135 && b * 115 < g * 100
         let blue = b > 63 && 2 * b > 3 * r && 5 * b > 6 * g
+        if y < 21 && x >= 12 && x < 68 && blue { backdrop += 1 }
+        if y < 5 && x >= 34 && x < 46 && min(r, g, b) > 178 { header += 1 }
+        if y >= 12 && y < 35 && (x < 3 || x >= 77) && r + g + b < 100 { border += 1 }
+        if y >= 22 && y < 34 && x >= 20 && x < 60 && r > 135 && g > 126 && b > 105 { light += 1 }
         if y >= 8 && y < 21 && x >= 13 && x < 67 && yellow { lettering += 1 }
         if y >= 22 && x >= 22 && x < 58 && blue { panel += 1 }
         if y < 15 && x >= 25 && x < 55 {
+          if r > 105 && r * 100 > g * 165 && r * 100 > b * 135 { red += 1 }
           if yellow { warm += 1 }
           if blue { cool += 1 }
         }
       }
     }
+    // A multi-line title above a blue information panel. The small white
+    // header separates full-frame titles from adverts and ordinary blue sets.
+    slate = lettering > 58 && panel > 315 && backdrop > 535 && header >= 5 && red < 20
+    slateMotion = backdrop > 510 && panel > 120 && red < 24
+    framed = border > 50 && sides > 470
+    blackout = border > 105 && sides > 720 && backdrop < 160
+    finale = warm > 22 && cool > 25 && red > 34 && backdrop > 170 && sides > 220 && panel < 275
+    credit =
+      red > 140 && sides > 880 && border > 118 && backdrop < 50 && panel < 65 && warm < 22
+      && light >= 4
     fadeIn = sides > 790 && panel > 35 && lettering > 3
     card = lettering > 91 && panel > 310 && sides > 950
     wide = sides > 840 && panel < 150
@@ -482,6 +517,51 @@ struct StageSignal {
   }
 }
 extension Reader {
+  // Sampled at 1 Hz. Each new card bounds the previous search but never
+  // supplies an end time. Intro cards and previews have no matching finale.
+  func stagedPerformances() -> [(Int, Int)]? {
+    let f = stageFrames
+    var starts = [Int]()
+    var i = 0
+    while i < f.count {
+      guard f[i].slate else {
+        i += 1
+        continue
+      }
+      let start = i
+      while i < f.count && f[i].slate { i += 1 }
+      if i - start >= 2 && i - start <= 16 { starts.append(start) }
+    }
+    guard !starts.isEmpty else { return nil }
+    var matches = [(Int, Int)]()
+    for (index, start) in starts.enumerated() {
+      let limit = index + 1 < starts.count ? starts[index + 1] : f.count
+      var k = start + 60
+      while k < limit {
+        guard f[k].finale || f[k].credit else {
+          k += 1
+          continue
+        }
+        let credits = f[k].credit
+        let first = k
+        while k < limit && (credits ? f[k].credit : f[k].finale) { k += 1 }
+        let run = k - first
+        // Require the preceding stage blackout or a sustained pull-back.
+        // Single dark frames, reaction shots and isolated logos are insufficient.
+        let dark = f[(first - 6)..<first].filter { $0.blackout }.count
+        let framed = f[first..<k].filter { $0.framed }.count
+        let reliable =
+          credits
+          ? (run >= 5 && dark >= 2)
+          : ((3...13).contains(run) && framed >= 1 && (dark >= 1 || framed >= 2))
+        if reliable && k < limit && !f[k].slate {
+          matches.append((start, k - 1))
+          break
+        }
+      }
+    }
+    return starts.count >= 2 || !matches.isEmpty ? matches : nil
+  }
   func stageRanges() -> [(Int, Int)] {
     let frames = stageFrames
     var openings = [Int]()
@@ -523,26 +603,74 @@ extension Reader {
   }
 }
 extension Job {
+  // A reaction portrait can appear over the curtain several seconds
+  // before the cut to the panel. Require a rapid, sustained, asymmetric
+  // change in the lower corner while the same closing shot is still up.
+  private func reactionStart(_ contrast: [Int], _ finale: [Bool], _ end: Int, _ rate: Double)
+    -> Int?
+  {
+    let hold = max(3, Int(0.36 * rate))
+    let rise = max(1, Int(0.16 * rate))
+    guard end > 2 * hold + rise else { return nil }
+    for i in hold..<(end - hold - rise) where contrast[i] >= 8 && finale[i] {
+      guard contrast[(i - hold)..<i].allSatisfy({ abs($0) < 8 }),
+        finale[(i - hold)..<(i + rise + hold)].allSatisfy({ $0 })
+      else { continue }
+      if contrast[(i + rise)..<(i + rise + hold)].allSatisfy({ $0 >= 25 }) {
+        // Include the onset of the animated inset in the excluded frames.
+        return max(0, i - max(1, Int((rate * 0.08).rounded())))
+      }
+    }
+    return nil
+  }
   // Narrow down the two cuts with full decoding around the coarse positions.
-  func stageEdge(_ doc: Doc, _ sec: Int, opening: Bool) throws -> Double {
-    let offset = max(0, sec - 1)
+  func stageEdge(_ doc: Doc, _ sec: Int, opening: Bool, structured: Bool = false) throws -> Double?
+  {
+    let lead = structured ? (opening ? 2 : 5) : 1
+    let offset = max(0, sec - lead)
+    let rate = structured ? max(1, min(60, doc.fps)) : 25
     let pixels = try run(
       "ffmpeg",
       [
         "-v", "error", "-nostdin", "-ss", String(offset), "-threads", "4", "-i", doc.url.path, "-t",
-        "3", "-map", "0:v:0", "-an", "-vf", "fps=25,scale=80:45:flags=fast_bilinear,format=rgb24",
-        "-f", "rawvideo", "-",
+        String(lead + (structured ? 3 : 2)), "-map", "0:v:0", "-an", "-vf",
+        "fps=\(rate),scale=80:45:flags=fast_bilinear,format=rgb24", "-f", "rawvideo", "-",
       ])
     var marks = [Bool]()
     var fade = [Bool]()
     var changes = [Int]()
+    var contrast = [Int]()
+    var finales = [Bool]()
     pixels.withUnsafeBytes { buf in
       let bytes = buf.bindMemory(to: UInt8.self)
       for i in 0..<(bytes.count / 10800) {
         let p = i * 10800
         let f = StageSignal(UnsafeBufferPointer(rebasing: bytes[p..<(p + 10800)]))
-        marks.append(opening ? f.card : f.closing)
-        fade.append(f.fadeIn)
+        if structured {
+          marks.append(opening ? f.slate : (f.finale || f.credit))
+          fade.append(f.slateMotion)
+          if !opening {
+            var diff = 0
+            for y in 24..<38 {
+              for x in 3..<16 {
+                for col in [x, 79 - x] {
+                  let j = p + (80 * y + col) * 3
+                  let r = Int(bytes[j])
+                  let g = Int(bytes[j + 1])
+                  let b = Int(bytes[j + 2])
+                  if r > 130 && g > 75 && b > 60 && r > g + 13 && r > b + 15 {
+                    diff += col == x ? 1 : -1
+                  }
+                }
+              }
+            }
+            contrast.append(diff)
+            finales.append(f.finale)
+          }
+        } else {
+          marks.append(opening ? f.card : f.closing)
+          fade.append(f.fadeIn)
+        }
         var delta = 0
         if i > 0 {
           for k in 0..<10800 { delta += abs(Int(bytes[p + k]) - Int(bytes[p + k - 10800])) }
@@ -551,30 +679,67 @@ extension Job {
       }
     }
     let hits = marks.indices.filter { i in marks[i] && i + 1 < marks.count && marks[i + 1] }
+    if structured {
+      let anchor = Int((Double(sec - offset) + 0.5) * rate)
+      guard let near = hits.min(by: { abs($0 - anchor) < abs($1 - anchor) }),
+        abs(near - anchor) <= Int(rate * 0.75)
+      else { return nil }
+      var edge = near
+      if opening {
+        while edge > 0 && (marks[edge - 1] || fade[edge - 1]) { edge -= 1 }
+        // Follow the animated entrance back to a cut or the start of a fade.
+        let lo = max(1, edge - Int(rate * 0.32))
+        if lo < edge {
+          let cut = (lo...edge).max { changes[$0] < changes[$1] }!
+          if changes[cut] > 35 {
+            edge = cut
+          } else {
+            while edge > lo && changes[edge - 1] > 2 { edge -= 1 }
+          }
+        }
+      } else {
+        // Track only the run around the coarse hit. A second logo after a
+        // reaction shot cannot extend the performance into an interview.
+        while edge < marks.count && marks[edge] { edge += 1 }
+        let lo = max(1, edge - Int(0.14 * rate))
+        let hi = min(changes.count, edge + Int(0.42 * rate) + 1)
+        guard lo < hi, let cut = (lo..<hi).max(by: { changes[$0] < changes[$1] }),
+          changes[cut] > 24
+        else { return nil }
+        edge = reactionStart(contrast, finales, cut, rate) ?? cut
+      }
+      return min(
+        doc.duration, ((Double(offset) + Double(edge) / rate) * doc.fps).rounded() / doc.fps)
+    }
     var time = Double(sec) + (opening ? 0 : 1)
     if opening, var start = hits.first {
       let lo = max(0, start - 16)
       while start > lo && fade[start - 1] { start -= 1 }
       while start > lo && changes[start] < 24 { start -= 1 }
-      time = Double(offset) + Double(start) / 25
+      time = Double(offset) + Double(start) / rate
     }
     if !opening, let end = hits.last {
       let exit = end + 2
       let window = max(1, exit - 3)..<min(changes.count, exit + 11)
       let cut = window.max(by: { changes[$0] < changes[$1] }) ?? exit
-      time = Double(offset) + Double(cut < changes.count && changes[cut] > 26 ? cut : exit) / 25
+      time = Double(offset) + Double(cut < changes.count && changes[cut] > 26 ? cut : exit) / rate
     }
     return max(0, min(doc.duration, (time * doc.fps).rounded() / doc.fps))
   }
-  func stageCuts(_ doc: Doc, _ matches: [(Int, Int)], _ progress: (Double) -> Void) throws -> [Cut]
-  {
+  func stageCuts(
+    _ doc: Doc, _ matches: [(Int, Int)], _ progress: (Double) -> Void, structured: Bool = false
+  ) throws -> [Cut] {
     var output = [Cut]()
     for (idx, pair) in matches.enumerated() {
       progress(0.95 + 0.049 * Double(idx) / Double(matches.count))
-      let a = try stageEdge(doc, pair.0, opening: true)
-      let b = try stageEdge(doc, pair.1, opening: false)
-      guard b > a + 1 else { continue }
-      output.append(Cut(name: String(format: "作品 %02d", idx + 1), a: a, b: b, note: "标题卡与落幕 · 待确认"))
+      guard let a = try stageEdge(doc, pair.0, opening: true, structured: structured),
+        let b = try stageEdge(doc, pair.1, opening: false, structured: structured),
+        b > a + 1, a >= (output.last?.b ?? 0)
+      else { continue }
+      output.append(
+        Cut(
+          name: String(format: "作品 %02d", output.count + 1), a: a, b: b,
+          note: structured ? Cut.stagedNote : "标题卡与落幕 · 待确认"))
     }
     return output
   }
