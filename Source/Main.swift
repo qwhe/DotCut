@@ -417,11 +417,12 @@ struct MainView: View {
                 s.export(precise, verify, jpg)
               } label: {
                 Label(
-                  s.queue.isEmpty ? "请先勾选片段" : "导出 \(s.queue.count) 个片段",
+                  s.naming ? "正在识别名称…" : s.queue.isEmpty ? "请先勾选片段" : "导出 \(s.queue.count) 个片段",
                   systemImage: "square.and.arrow.up"
                 ).frame(minWidth: 110)
               }.buttonStyle(Pill(primary: true)).keyboardShortcut("e").disabled(
-                (jpg && s.preparing) || s.queue.isEmpty || (s.cut == nil && s.beginning != nil)
+                s.naming || (jpg && s.preparing) || s.queue.isEmpty
+                  || (s.cut == nil && s.beginning != nil)
               ).opacity(s.queue.isEmpty || (s.cut == nil && s.beginning != nil) ? 0.45 : 1)
             }
           }

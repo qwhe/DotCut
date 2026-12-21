@@ -26,6 +26,7 @@ final class Studio: ObservableObject {
   var canUndo: Bool {
     beginning != nil || mark != nil || source.flatMap { history[$0.id]?.last } != nil
   }
+  var naming: Bool { queue.contains { loading[$0.1.id] != nil && $0.1.needsTitle } }
   var preparing: Bool { queue.contains { loading[$0.1.id] != nil && $0.1.cover == nil } }
 
   let player = AVPlayer()
@@ -398,16 +399,7 @@ final class Studio: ObservableObject {
       coverQueue.async { [weak self] in
         let job = Job()
         let pick: CoverPick? = autoreleasepool {
-          if let t = cut.cover {
-            guard let bytes = try? job.jpeg(d, t, width: 1280) else { return nil }
-            return CoverPick(time: t, name: nil, artist: nil, source: nil, jpeg: bytes)
-          }
-          var original = cut
-          if let t = cut.initialStart {
-            original.a = t
-            original.b = min(d.duration, max(cut.b, t + 1))
-          }
-          return try? job.pickCover(d, original)
+          return try? job.prepareCover(d, cut)
         }
         DispatchQueue.main.async {
           guard let self, self.loading[id] == token else { return }
@@ -421,16 +413,8 @@ final class Studio: ObservableObject {
           }
           self.photos[id] = image
           var live = self.docs[i].cuts[j]
-          if live.cover == nil {
-            live.cover = pick.time
-            if live.initialStart == nil { live.initialStart = cut.a }
-            if live.named != true, let name = pick.name,
-              live.name.range(of: "^(片段|舞台|作品) [0-9]+$", options: .regularExpression) != nil
-            {
-              live.name = name
-              live.artist = pick.artist
-              live.titleSource = pick.source
-            }
+          if live.cover == nil || (live.needsTitle && pick.name != nil) {
+            live.applyCover(pick, originalStart: cut.a)
             self.docs[i].cuts[j] = live
             self.store(artwork: true)
           }
@@ -655,6 +639,10 @@ final class Studio: ObservableObject {
     }
   }
   func export(_ precise: Bool, _ verify: Bool, _ jpg: Bool = false) {
+    if naming {
+      status = "正在识别作品名和小组名，请稍后导出"
+      return
+    }
     if jpg && preparing {
       status = "封面还在提取，请稍后导出"
       return
@@ -671,6 +659,8 @@ final class Studio: ObservableObject {
     p.canCreateDirectories = true
     p.prompt = "导出到这里"
     p.message = "将导出 \(items.count) 个 MP4" + (jpg ? " 和同名 JPG 封面" : "") + "，同名文件自动编号。"
+    let unnamed = items.filter { $0.1.needsTitle }.count
+    if unnamed > 0 { p.message += " 其中 \(unnamed) 段未识别出名称，将使用编号。可取消后双击片段名称修改。" }
     if !precise { p.message += " 快剪可能保留播放器隐藏的边界帧。分享敏感内容时请用精确导出。" }
     guard p.runModal() == .OK, let dir = p.url else { return }
     store()

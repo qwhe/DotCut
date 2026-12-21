@@ -25,6 +25,21 @@ struct Cut: Identifiable, Codable {
     return ["需确认结尾", "疑似快剪 / 预告", "待复核", "标题卡与落幕 · 待确认", "请核对开头", "请核对结尾", "音乐与画面 · 待确认"].contains(
       note)
   }
+  var needsTitle: Bool {
+    named != true && (artist ?? "").isEmpty
+      && name.range(of: "^(片段|舞台|作品) [0-9]+$", options: .regularExpression) != nil
+  }
+  mutating func applyCover(_ pick: CoverPick, originalStart: Double) {
+    if cover == nil {
+      cover = pick.time
+      if initialStart == nil { initialStart = originalStart }
+    }
+    if needsTitle, let title = pick.name, !title.isEmpty {
+      name = title
+      artist = pick.artist
+      titleSource = pick.source
+    }
+  }
   var displayName: String { [name, artist ?? ""].filter { !$0.isEmpty }.joined(separator: " - ") }
   var duration: Double { b - a - omit.reduce(0) { $0 + $1.b - $1.a } }
   var valid: Bool {
