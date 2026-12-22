@@ -3,7 +3,14 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 final class Studio: ObservableObject {
-  @Published var docs = [Doc]()
+  @Published var docs = [Doc]() {
+    didSet {
+      for (id,task) in titleLookups {
+        if let doc=docs.first(where:{$0.id==task.docID}),doc.cuts.contains(where:{task.matches(doc,$0)}) {continue}
+        dismissTitle(id)
+      }
+    }
+  }
   @Published var di = 0
   @Published var ci = 0
   @Published var progress = 0.0
@@ -20,7 +27,7 @@ final class Studio: ObservableObject {
   @Published var loading = [UUID: UUID]()
   @Published var hover: UUID?
   private var history = [UUID: [([Cut], Int)]]()
-  let coverQueue = DispatchQueue(label: "DotCut.cover", qos: .userInitiated)
+  let coverQueue = DispatchQueue(label: "DotCut.cover", qos: .utility)
   var keyMonitor: Any?
   var hasPendingEnd: Bool { source.map { endFirst.contains($0.id) } ?? false }
   var canUndo: Bool {
@@ -45,7 +52,7 @@ final class Studio: ObservableObject {
   let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
     "DotCut-" + UUID().uuidString)
   var library = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-    .appendingPathComponent("Dot Cut/Edits")
+    .appendingPathComponent("Dot Cut Preview 1222/Edits")
   private var request = 0
   private var target: Double?
   var now: Double {
@@ -121,6 +128,7 @@ final class Studio: ObservableObject {
     ) { [weak self] _ in
       guard let self else { return }
       self.job.stop()
+      self.analysisJob?.stop()
       try? FileManager.default.removeItem(at: self.scratch)
     }
     observer = player.addPeriodicTimeObserver(
@@ -391,10 +399,74 @@ final class Studio: ObservableObject {
     prepare(docs[di])
     status = cover == nil ? "正在重新选取片头" : "已设为封面 · 剪辑范围不变"
   }
+  struct TitleLookup {
+    let docID: UUID
+    let clip: Cut
+    let token = UUID()
+    let worker = Job()
+    var status = "正在读取片头…"
+    var result: (String,String?)?
+    var finished = false
+    func matches(_ d: Doc, _ c: Cut) -> Bool {
+      docID == d.id && clip.id == c.id && clip.a == c.a && clip.b == c.b
+        && clip.name == c.name && clip.artist == c.artist && clip.named == c.named
+        && clip.omit.map {[$0.a,$0.b]} == c.omit.map {[$0.a,$0.b]}
+    }
+  }
+  @Published var titleLookups = [UUID:TitleLookup]()
+  private var titleRevision = [UUID:UUID]()
+  private let titleQueue = DispatchQueue(label:"DotCut.title",qos:.utility)
+  func dismissTitle(_ id: UUID) {
+    titleLookups.removeValue(forKey:id)?.worker.stop()
+  }
+  func detectTitle(_ d: Doc, _ c: Cut, frame: Double? = nil) {
+    let task = TitleLookup(docID:d.id,clip:c)
+    guard !busy, let live = source, live.cuts.contains(where:{task.matches(live,$0)}) else {return}
+    let id=c.id
+    dismissTitle(id)
+    titleRevision[id]=task.token
+    titleLookups[id]=task
+    titleQueue.async { [weak self] in
+      let answer = try? task.worker.titleOnly(d,c,frame:frame) { message in
+        DispatchQueue.main.async { [weak self] in
+          guard self?.titleLookups[id]?.token == task.token else { return }
+          self?.titleLookups[id]?.status = message
+        }
+      }
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.titleLookups[id]?.token == task.token else { return }
+        guard let doc=self.docs.first(where:{$0.id == d.id}),
+          doc.cuts.contains(where:{task.matches(doc,$0)}) else {
+            self.dismissTitle(id)
+            return
+        }
+        var done=task
+        done.finished=true
+        done.result=answer
+        done.status=answer == nil ? "未识别到标题，已保留原名" : "候选标题"
+        self.titleLookups[id]=done
+      }
+    }
+  }
+  func acceptTitle(_ id: UUID) {
+    guard !busy, let task=titleLookups[id],let result=task.result,let d=source,
+      let i=d.cuts.firstIndex(where:{task.matches(d,$0)}) else {return}
+    checkpoint()
+    dismissTitle(id)
+    var updated=d.cuts[i]
+    updated.name=result.0
+    if let artist=result.1,!artist.isEmpty { updated.artist=artist }
+    updated.named=true
+    updated.titleSource="重新识别 · 已确认"
+    docs[di].cuts[i]=updated
+    store()
+    status="标题已更新 · ⌘Z 可恢复原名"
+  }
   func prepare(_ d: Doc) {
     for cut in d.cuts where photos[cut.id] == nil && loading[cut.id] == nil {
       let token = UUID()
       let id = cut.id
+      let revision = titleRevision[id]
       loading[id] = token
       coverQueue.async { [weak self] in
         let job = Job()
@@ -414,7 +486,11 @@ final class Studio: ObservableObject {
           self.photos[id] = image
           var live = self.docs[i].cuts[j]
           if live.cover == nil || (live.needsTitle && pick.name != nil) {
-            live.applyCover(pick, originalStart: cut.a)
+            if self.titleRevision[id] == revision && self.titleLookups[id] == nil && live.a == cut.a && live.b == cut.b {
+              live.applyCover(pick, originalStart: cut.a)
+            } else if live.cover == nil && live.a == cut.a {
+              live.cover = pick.time
+            }
             self.docs[i].cuts[j] = live
             self.store(artwork: true)
           }
@@ -465,11 +541,13 @@ final class Studio: ObservableObject {
     job = Job()
     return job
   }
-  @Published var pending = [URL]()
+  @Published var importing = false
   @Published var scanning = false
   @Published var scanName = ""
-  @Published var scanStart = Date()
+  @Published var scanMessage = ""
+  @Published var scanProgress = 0.0
   @Published var cancelling = false
+  private var analysisJob: Job?
   var recent: [URL] {
     (UserDefaults.standard.stringArray(forKey: "lastClips") ?? []).filter {
       FileManager.default.fileExists(atPath: $0)
@@ -486,159 +564,149 @@ final class Studio: ObservableObject {
     ]
     if p.runModal() == .OK { ask(p.urls) }
   }
+  func chooseTools() {
+    let p = NSOpenPanel()
+    p.canChooseFiles = false
+    p.canChooseDirectories = true
+    p.prompt = "使用此文件夹"
+    p.message = "选择同时装有 ffmpeg 和 ffprobe 的文件夹。"
+    guard p.runModal() == .OK, let url = p.url else { return }
+    guard Job.hasTools(in: url) else {
+      problem = "这个文件夹没有同时包含可执行的 ffmpeg 和 ffprobe。"
+      return
+    }
+    let worker = Job()
+    do {
+      try worker.checkTools(in: url)
+      UserDefaults.standard.set(url.path, forKey: "ffmpegDirectory")
+      status = "已找到 FFmpeg 和 ffprobe"
+    } catch { problem = error.localizedDescription }
+  }
   func ask(_ urls: [URL]) {
-    guard !busy, pending.isEmpty else { return }
-    stop()
-    pending = urls.filter { $0.isFileURL }
-  }
-  func importMode(_ auto: Bool) {
-    let files = pending
-    pending = []
-    load(files, automatic: auto)
-  }
-  func cancelScan() {
-    cancelling = true
-    job.stop()
-  }
-  func applyScan(_ scan: Doc, at i: Int) {
-    let old = docs[i]
-    guard old.fingerprint == scan.fingerprint else {
-      docs[i] = scan
-      return
-    }
-    guard !scan.cuts.isEmpty else { return }
-    if i == di { checkpoint() }
-    docs[i].cuts = scan.cuts
-    docs[i].previewURL = scan.previewURL
-    suggestions[old.id] = nil
-  }
-  func load(_ urls: [URL], automatic: Bool = true, rescan: Bool = false) {
-    if rescan && beginning != nil {
-      status = markHint
-      return
-    }
-    guard !busy, !urls.isEmpty else { return }
+    guard !busy, !importing, !scanning else { return }
     var seen = Set<URL>()
     let list = urls.filter { $0.isFileURL && seen.insert($0).inserted }
     guard !list.isEmpty else { return }
-    let old = docs
+    let worker = Job()
     let cache = library
-    let worker = start("正在读取视频…")
-    let dir = Bundle.main.resourceURL!
     let temp = scratch
-    scanName = list[0].lastPathComponent
-    scanStart = Date()
-    scanning = automatic
-    cancelling = false
+    importing = true
+    status = "正在读取视频…"
     DispatchQueue.global(qos: .userInitiated).async {
-      var added = [Doc]()
+      var imported = [Doc]()
       var errors = [String]()
-      var found = 0
-      var replaced = false
-      for (n, url) in list.enumerated() {
-        if worker.stopped { break }
-        let name = (list.count > 1 ? "\(n+1) / \(list.count)   ·   " : "") + url.lastPathComponent
-        let update: (Double, String) -> Void = { fraction, message in
-          DispatchQueue.main.async {
-            guard self.job === worker, self.busy else { return }
-            self.scanName = name
-            self.status = message
-            self.progress = max(self.progress, (Double(n) + fraction) / Double(list.count))
-          }
-        }
+      var fingerprints = Set<String>()
+      for url in list {
         do {
-          update(0, "正在读取视频…")
-          var d = try worker.probe(url)
-          if added.contains(where: { $0.fingerprint == d.fingerprint }) { continue }
-          d.previewURL = try worker.preparePreview(d, temp) { update(0.015, "正在准备兼容预览…") }
+          var d = try worker.previewDoc(url, temp)
+          guard fingerprints.insert(d.fingerprint).inserted else { continue }
           let file = cache.appendingPathComponent(d.fingerprint + ".json")
-          var saved = [Cut]()
-          if !rescan {
-            if let existing = old.first(where: { $0.fingerprint == d.fingerprint }) {
-              saved = existing.cuts
-              d.id = existing.id
-            } else if let data = try? Data(contentsOf: file) {
-              saved = try JSONDecoder().decode([Cut].self, from: data)
-            }
-            saved.removeAll {
-              !$0.enabled && $0.note.hasSuffix("· 整段") && $0.omit.isEmpty && $0.a == 0
-                && $0.b == d.duration && $0.name == url.deletingPathExtension().lastPathComponent
-            }
+          if let data = try? Data(contentsOf: file) {
+            d.cuts = try JSONDecoder().decode([Cut].self, from: data)
           }
-          d.cuts = saved
-          if automatic {
-            var fresh = [Cut]()
-            if d.duration > 12 {
-              fresh = try worker.autoCuts(d, dir) { p, msg in update(0.045 + p * 0.945, msg) }
-            }
-            // Retire superseded automatic guesses only after a successful scan.
-            // Manual cuts, custom names and covers remain. store() archives the old list.
-            if fresh.contains(where: { $0.note == Cut.stagedNote }),
-              d.cuts.contains(where: { $0.oldAutomaticRange })
-            {
-              d.cuts.removeAll { $0.oldAutomaticRange }
-              replaced = true
-            }
-            found += fresh.count
-            for c in fresh
-            where !d.cuts.contains(where: { abs($0.a - c.a) < 1 && abs($0.b - c.b) < 2 }) {
-              d.cuts.append(c)
-            }
-          }
-          if !worker.stopped {
-            added.append(d)
-            update(1, "正在整理片段…")
-          }
-        } catch {
-          if !worker.stopped {
-            errors.append(url.lastPathComponent + "  " + error.localizedDescription)
-          }
-        }
-      }
-      let result = added
-      let err = errors
-      let total = found
-      let updated = replaced
-      DispatchQueue.main.async {
-        self.busy = false
-        self.scanning = false
-        self.cancelling = false
-        if !result.isEmpty {
-          for d in result {
-            if let i = self.docs.firstIndex(where: { $0.fingerprint == d.fingerprint })
-              ?? self.docs.firstIndex(where: { $0.url == d.url })
-            {
-              if rescan { self.applyScan(d, at: i) } else { self.docs[i] = d }
-              self.prepare(self.docs[i])
+          imported.append(d)
+          let ready = d
+          let first = imported.count == 1
+          DispatchQueue.main.async {
+            let index: Int
+            if let existing = self.docs.firstIndex(where: { $0.fingerprint == ready.fingerprint }) {
+              index = existing
             } else {
-              self.docs.append(d)
-              self.prepare(d)
+              self.docs.append(ready)
+              index = self.docs.count - 1
             }
+            if first && !self.busy && self.beginning == nil && (self.player.currentItem == nil || self.source?.id != self.docs[index].id) {
+              self.select(index)
+            }
+            self.prepare(self.docs[index])
+            UserDefaults.standard.set(self.docs.map { $0.url.path }, forKey: "lastClips")
           }
-          let index = self.docs.firstIndex(where: { $0.url == result[0].url }) ?? 0
-          self.select(index)
-          if !automatic { self.newClip() }
-          UserDefaults.standard.set(self.docs.map { $0.url.path }, forKey: "lastClips")
-          self.store()
+        } catch { errors.append(url.lastPathComponent + " · " + error.localizedDescription) }
+      }
+      let ready = imported
+      let failures = errors
+      DispatchQueue.main.async {
+        self.importing = false
+        if !self.busy { self.status = ready.isEmpty ? "没有导入视频" : self.markHint }
+        if !failures.isEmpty { self.problem = failures.joined(separator: "\n") }
+        if Job.hasTools {
+          self.beginAnalysis(ready.compactMap { d in
+            self.docs.first { $0.fingerprint == d.fingerprint }
+          })
+        } else if !ready.isEmpty && !self.busy {
+          self.status = "可直接手剪 · 自动分段和精确导出需要 FFmpeg"
         }
-        if worker.stopped {
-          self.status = "已取消，已完成的素材仍可编辑"
-        } else if result.isEmpty {
-          self.status = "没有导入视频"
-        } else if rescan {
-          self.status = total > 0 ? "重新扫描完成 · 按 ⌘Z 恢复之前的片段" : "未找到新片段，原有剪辑已保留"
-        } else if updated {
-          self.status = "已更新自动分段 · 旧记录可在「历史版本」恢复"
-        } else if automatic {
-          self.status = total > 0 ? "找到 \(total) 个候选片段 · 试看后勾选导出" : "没有找到可靠的分段，可以直接手剪"
-        } else {
-          self.status = self.markHint
-        }
-        if !err.isEmpty { self.problem = err.joined(separator: "\n") }
       }
     }
   }
-  func export(_ precise: Bool, _ verify: Bool, _ jpg: Bool = false) {
+  func rescan(_ doc: Doc) {
+    guard !busy, !importing, !scanning else { return }
+    guard Job.hasTools else { problem = Job.missingTools; return }
+    beginAnalysis([doc])
+  }
+  func cancelScan() {
+    cancelling = true
+    analysisJob?.stop()
+  }
+  private func beginAnalysis(_ inputs: [Doc]) {
+    let items = inputs.filter { $0.duration > 12 }
+    guard !items.isEmpty, !scanning, let resources = Bundle.main.resourceURL else { return }
+    let worker = Job()
+    worker.backgroundScan = true
+    analysisJob = worker
+    scanning = true
+    scanProgress = 0
+    scanMessage = "正在自动分段"
+    cancelling = false
+    scanName = items[0].url.lastPathComponent
+    DispatchQueue.global(qos: .utility).async {
+      var failure: String?
+      for (n, doc) in items.enumerated() where !worker.stopped {
+        do {
+          let cuts = try worker.autoCuts(doc, resources) { fraction, message in
+            DispatchQueue.main.async {
+              guard self.analysisJob === worker, !worker.stopped else { return }
+              self.scanName = doc.url.lastPathComponent
+              self.scanMessage = message
+              self.scanProgress = max(self.scanProgress, (Double(n) + fraction) / Double(items.count))
+            }
+          }
+          DispatchQueue.main.async {
+            guard self.analysisJob === worker, !worker.stopped,
+              let i = self.docs.firstIndex(where: { $0.id == doc.id }) else { return }
+            // Merge into the live list, never replace edits made while analysis ran.
+            var next = self.docs[i].cuts
+            for var cut in cuts
+            where !next.contains(where: { abs($0.a - cut.a) < 1 && abs($0.b - cut.b) < 2 }) {
+              cut.enabled = false
+              next.append(cut)
+            }
+            if next.count != self.docs[i].cuts.count {
+              self.docs[i].cuts = next
+              self.store()
+              self.prepare(self.docs[i])
+            }
+          }
+        } catch { if !worker.stopped { failure = error.localizedDescription } }
+      }
+      let message = failure
+      DispatchQueue.main.async {
+        guard self.analysisJob === worker else { return }
+        self.analysisJob = nil
+        self.scanning = false
+        self.cancelling = false
+        if !self.busy {
+          self.status = worker.stopped ? "已停止分析 · 手动剪辑保留"
+            : message.map { "部分素材未能自动分段 · " + $0 } ?? "自动分段完成 · 请试看候选片段"
+        }
+      }
+    }
+  }
+  func export(_ precise: Bool, _ verify: Bool, _ jpg: Bool = false, _ hardware: Bool = false) {
+    if (precise || verify || queue.contains { !$0.1.omit.isEmpty }) && !Job.hasTools {
+      problem = Job.missingTools
+      return
+    }
     if naming {
       status = "正在识别作品名和小组名，请稍后导出"
       return
@@ -661,18 +729,28 @@ final class Studio: ObservableObject {
     p.message = "将导出 \(items.count) 个 MP4" + (jpg ? " 和同名 JPG 封面" : "") + "，同名文件自动编号。"
     let unnamed = items.filter { $0.1.needsTitle }.count
     if unnamed > 0 { p.message += " 其中 \(unnamed) 段未识别出名称，将使用编号。可取消后双击片段名称修改。" }
-    if !precise { p.message += " 快剪可能保留播放器隐藏的边界帧。分享敏感内容时请用精确导出。" }
+    if !precise {
+      if items.contains(where: { !$0.1.omit.isEmpty }) {
+        p.message += " 含跳过区间的片段会重新编码。"
+      }
+      p.message += " 其余片段复制原始音画，不会自动重新编码。快剪可能保留隐藏的边界帧，严格裁切请选精确。"
+    } else { p.message += " 精确模式将重新编码。" }
+    if precise || items.contains(where: { !$0.1.omit.isEmpty }) {
+      p.message += hardware ? " 使用硬件 H.264（8 位 SDR），非无损。若不支持请关闭硬件加速。" : " 使用软件 H.264（8 位 SDR），非无损。"
+    }
+    if verify { p.message += " 导出后还会完整解码检查。" }
     guard p.runModal() == .OK, let dir = p.url else { return }
     store()
     let worker = start("准备导出…")
     DispatchQueue.global(qos: .userInitiated).async {
+      let started = Date()
       var done = 0
       var errors = [String]()
       for (n, pair) in items.enumerated() {
         if worker.stopped { break }
         do {
           _ = try worker.export(
-            pair.0, pair.1, dir, precise: precise, verify: verify, jpg: jpg,
+            pair.0, pair.1, dir, precise: precise, verify: verify, jpg: jpg, hardware: hardware,
             progress: { fraction in
               DispatchQueue.main.async {
                 self.progress = max(self.progress, (Double(n) + fraction) / Double(items.count))
@@ -688,7 +766,7 @@ final class Studio: ObservableObject {
           if !worker.stopped { errors.append(pair.1.name + "\n" + error.localizedDescription) }
         }
       }
-      let message = (worker.stopped ? "已停止  ·  " : "") + "已导出 \(done) / \(items.count) 个片段"
+      let message = (worker.stopped ? "已停止  ·  " : "") + "已导出 \(done) / \(items.count) 个片段 · \(stamp(Date().timeIntervalSince(started)))"
       let err = errors
       DispatchQueue.main.async {
         self.busy = false

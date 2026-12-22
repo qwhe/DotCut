@@ -56,6 +56,37 @@ struct ClipCard: View {
           Image(systemName: "text.viewfinder").foregroundStyle(.orange).help("文字识别结果，请核对")
         }
       }.padding(.horizontal, 3)
+      VStack(alignment:.leading,spacing:6) {
+        if let task=s.titleLookups[c.id],task.matches(d,c) {
+          if let result=task.result {
+            Text("候选 · " + [result.0,result.1 ?? c.artist ?? ""].filter{!$0.isEmpty}.joined(separator:" - "))
+              .fixedSize(horizontal:false,vertical:true).foregroundStyle(mint)
+            HStack {
+              Button("采用标题") { s.acceptTitle(c.id) }.foregroundStyle(mint)
+              Spacer()
+              Button("保留原名") { s.dismissTitle(c.id) }
+            }
+          } else {
+            HStack {
+              if !task.finished { ProgressView().controlSize(.small) }
+              Text(task.status).foregroundStyle(faint)
+              Spacer()
+              Button(task.finished ? "关闭" : "取消") { s.dismissTitle(c.id) }
+            }
+          }
+        } else {
+          HStack {
+            Button { s.detectTitle(d,c) } label: {
+              Label("重新识别标题",systemImage:"text.viewfinder")
+            }.foregroundStyle(mint).help("只查找本段片头附近的标题，不重新分段")
+            Spacer()
+            if selected {
+              Button("识别当前画面") { s.detectTitle(d,c,frame:s.now) }
+                .help("用播放器当前帧提取候选，不修改剪点和封面")
+            }
+          }
+        }
+      }.buttonStyle(.plain).font(.caption).padding(.horizontal,3)
     }.padding(9).frame(width: 260)
       .background(
         selected ? mint.opacity(0.09) : Color.white.opacity(0.035),
@@ -382,7 +413,7 @@ extension Studio {
       guard let s = self, let win = NSApp.keyWindow, win === NSApp.mainWindow,
         win.attachedSheet == nil,
         win.firstResponder as? NSTextView == nil, NSApp.modalWindow == nil,
-        !s.busy, s.pending.isEmpty, s.renameID == nil, s.problem.isEmpty, let d = s.source
+        !s.busy, s.renameID == nil, s.problem.isEmpty, let d = s.source
       else { return e }
       let flags = e.modifierFlags.intersection([.command, .control, .option, .shift])
       let k = e.keyCode

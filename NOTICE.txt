@@ -1,0 +1,9 @@
+Dot Cut 0.4.7 • macOS 14+ • Apple Silicon (arm64)
+Dot Cut 的应用代码使用 MIT 许可。见上级目录 LICENSE。
+ffmpeg 与 ffprobe 是单独的命令行程序，通过独立进程运行。两者按 GNU GPL 第 2 版或更高版本分发，含静态链接的 x264。无担保。请保留这些许可和随附源码。
+Dot Cut is MIT licensed. The separate ffmpeg and ffprobe executables use FFmpeg 8.1.4 built with GPL components including x264, under GNU GPL version 2 or later. No warranty. See COPYING.GPLv2, COPYING.LGPLv2.1, LICENSE.md and x264-COPYING. Copyright belongs to the respective FFmpeg developers and the x264 project and contributors. Additional per-file notices are in the complete corresponding source archives.
+FFmpeg https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz
+x264 https://code.videolan.org/videolan/x264/-/archive/b35605ace3ddf7c1a5d67a2eb553f034aef41d55/x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz (saved as x264.tar.gz)
+The original archives are included unmodified. No source patches. The build script adjusts a generated pkg-config prefix for non-ASCII paths. Build configuration and dependency lists are included. No network protocols or nonfree components are enabled.
+To rebuild the independent tools, copy this entire ThirdParty folder to a writable location. On an Apple Silicon Mac with Command Line Tools and pkg-config, run shasum -a 256 -c SHA256SUMS then bash rebuild.sh from that copy. Outputs are work/ffmpeg and work/ffprobe. For a new bundle copy these executables into Contents/Helpers, sign each helper then the application with your own identity. The supplied app is locally ad hoc signed, not notarized.
+No additional codec patent licenses are granted. See https://ffmpeg.org/legal.html for distribution considerations.

@@ -100,11 +100,11 @@ struct Sidebar: View {
             .caption.monospacedDigit()
           ).foregroundStyle(faint)
           Spacer()
-          Button("重新扫描") { ask = true }.disabled(s.beginning != nil).buttonStyle(.plain)
+          Button("重新扫描") { ask = true }.disabled(s.beginning != nil || s.scanning || s.importing).buttonStyle(.plain)
             .foregroundStyle(mint).confirmationDialog(
-              "找到新片段后会替换当前剪辑，可按 ⌘Z 撤销。", isPresented: $ask, titleVisibility: .visible
+              "仅补充新的候选片段，不修改已有剪辑。", isPresented: $ask, titleVisibility: .visible
             ) {
-              Button("重新扫描", role: .destructive) { s.load([d.url], rescan: true) }
+              Button("重新扫描") { s.rescan(d) }
             }
         }
         Divider()
@@ -196,7 +196,7 @@ struct Empty: View {
       VictoryMark().frame(width: 106, height: 106).accessibilityHidden(true)
       VStack(spacing: 10) {
         Text("把视频拖到这里").font(.system(size: 28, weight: .semibold))
-        Text("导入后，可选自动分段或手动分段").foregroundStyle(faint)
+        Text("导入就能手剪，自动分段在后台进行").foregroundStyle(faint)
       }.padding(.top, 14)
       Button {
         s.choose()
@@ -216,100 +216,12 @@ struct Empty: View {
       ).padding(28)
   }
 }
-struct ImportChoice: View {
-  @ObservedObject var s: Studio
-  func option(_ auto: Bool) -> some View {
-    Button {
-      s.importMode(auto)
-    } label: {
-      HStack(spacing: 16) {
-        Image(systemName: auto ? "waveform.and.magnifyingglass" : "scissors")
-          .font(.system(size: 22, weight: .medium)).foregroundStyle(auto ? mint : Color.white)
-          .frame(width: 46, height: 46).background(
-            (auto ? mint : Color.white).opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
-        VStack(alignment: .leading, spacing: 5) {
-          Text(auto ? "自动分段" : "手动分段").font(.system(size: 17, weight: .semibold))
-          Text(auto ? "分析声音和重复画面，找出可能的片段" : "空格播放或暂停，F 标开头，J 标结尾").font(.system(size: 13))
-            .foregroundStyle(faint)
-        }
-        Spacer()
-        Image(systemName: "chevron.right").foregroundStyle(auto ? mint : faint)
-      }.padding(17).background(
-        (auto ? mint : Color.white).opacity(0.05), in: RoundedRectangle(cornerRadius: 14)
-      )
-      .overlay(RoundedRectangle(cornerRadius: 14).stroke(auto ? mint.opacity(0.45) : line))
-      .contentShape(Rectangle())
-    }.buttonStyle(.plain)
-  }
-  var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      HStack {
-        Text("想怎么剪？").font(.system(size: 24, weight: .bold))
-        Spacer()
-        Button {
-          s.pending = []
-        } label: {
-          Image(systemName: "xmark.circle.fill").font(.title2).foregroundStyle(faint)
-        }.buttonStyle(.plain).keyboardShortcut(.cancelAction).help("取消导入")
-      }
-      Text(
-        (s.pending.first?.lastPathComponent ?? "")
-          + (s.pending.count > 1 ? " 等 \(s.pending.count) 个视频" : "")
-      ).lineLimit(1).truncationMode(.middle).foregroundStyle(faint).padding(.bottom, 8)
-      option(true)
-      option(false)
-      Text("原片和已有标记会保留。自动找到的片段可先试看。").font(.caption).foregroundStyle(faint).padding(.top, 5)
-    }.padding(28).frame(width: 488).background(panel).preferredColorScheme(.dark)
-  }
-}
-struct ScanProgress: View {
-  @ObservedObject var s: Studio
-  var body: some View {
-    VStack(spacing: 22) {
-      HStack {
-        VStack(alignment: .leading, spacing: 9) {
-          Text(s.cancelling ? "正在停止…" : "正在自动分段").font(.system(size: 25, weight: .bold))
-          Text(s.scanName).font(.system(size: 14)).foregroundStyle(faint).lineLimit(1)
-            .truncationMode(.middle)
-        }
-        Spacer()
-        Text("\(Int(min(s.progress,1)*100))%").font(
-          .system(size: 50, weight: .bold, design: .rounded)
-        ).monospacedDigit().foregroundStyle(mint)
-      }
-      GeometryReader { g in
-        ZStack(alignment: .leading) {
-          Capsule().fill(Color.white.opacity(0.11))
-          Capsule().fill(mint).frame(width: max(0, min(1, s.progress) * g.size.width)).animation(
-            .easeOut(duration: 0.25), value: s.progress)
-        }
-      }.frame(height: 16).accessibilityLabel("分段进度").accessibilityValue("\(Int(s.progress*100))%")
-      HStack(spacing: 10) {
-        ProgressView().controlSize(.small)
-        Text(s.status).font(.system(size: 14)).monospacedDigit()
-        Spacer()
-        TimelineView(.periodic(from: s.scanStart, by: 1)) { tick in
-          Text("已用时 " + stamp(tick.date.timeIntervalSince(s.scanStart))).font(
-            .callout.monospacedDigit()
-          ).foregroundStyle(faint)
-        }
-      }
-      Divider()
-      HStack {
-        Text("正在本机处理，原片保持不变").foregroundStyle(faint)
-        Spacer()
-        Button("停止分析") { s.cancelScan() }.buttonStyle(Pill()).disabled(s.cancelling)
-      }
-    }.padding(36).frame(width: 640).background(panel, in: RoundedRectangle(cornerRadius: 22))
-      .overlay(RoundedRectangle(cornerRadius: 22).stroke(line))
-      .frame(maxWidth: .infinity, maxHeight: .infinity).background(canvas)
-  }
-}
 struct MainView: View {
   @StateObject private var s = Studio()
   @State private var over = false
-  @AppStorage("precise") var precise = true
-  @AppStorage("verify") var verify = true
+  @AppStorage("precise") var precise = Job.hasTools
+  @AppStorage("hardware") var hardware = true
+  @AppStorage("verifyExportFullDecode") var verify = false
   @AppStorage("exportCover") var jpg = false
   @State private var info = false
   @State private var historyOpen = false
@@ -326,6 +238,15 @@ struct MainView: View {
           }.contentShape(Rectangle())
         }.buttonStyle(.plain).help("关于 Dot Cut").accessibilityLabel("关于 Dot Cut")
         Spacer()
+        if s.scanning {
+          Text(s.cancelling ? "正在停止…" : "自动分段 · \(Int(s.scanProgress * 100))%")
+            .font(.caption).help(s.scanName + " · " + s.scanMessage)
+          ProgressView(value: s.scanProgress).frame(width: 72)
+          Button("取消分析") { s.cancelScan() }.buttonStyle(.plain).disabled(s.cancelling)
+        } else if s.importing {
+          ProgressView().controlSize(.small)
+          Text("读取素材…").font(.caption)
+        }
         if s.source != nil {
           Button {
             historyOpen = true
@@ -347,13 +268,11 @@ struct MainView: View {
           s.choose()
         } label: {
           Label("导入视频", systemImage: "plus")
-        }.buttonStyle(Pill()).keyboardShortcut("o").disabled(s.busy)
+        }.buttonStyle(Pill()).keyboardShortcut("o").disabled(s.busy || s.importing || s.scanning)
       }.padding(.horizontal, 22).frame(height: 64)
       Divider()
       Group {
-        if s.scanning {
-          ScanProgress(s: s)
-        } else if let d = s.source {
+        if let d = s.source {
           HStack(spacing: 0) {
             Sidebar(s: s)
             VStack(spacing: 14) {
@@ -381,8 +300,8 @@ struct MainView: View {
         } else {
           Empty(s: s)
         }
-      }.disabled(s.busy && !s.scanning)
-      if !s.scanning {
+      }.disabled(s.busy)
+      Group {
         Divider()
         HStack(spacing: 14) {
           if s.busy {
@@ -403,18 +322,19 @@ struct MainView: View {
             Spacer()
             if !s.docs.isEmpty && (!s.queue.isEmpty || s.cut != nil) {
               Picker("", selection: $precise) {
-                Text("智能快剪").tag(false)
+                Text("原码快剪").tag(false)
                 Text("精确").tag(true)
               }.pickerStyle(.segmented).frame(width: 155).labelsHidden().help(
-                "快剪优先保留原编码，必要时自动转精确。精确会重新编码，适合分享和严格裁切。")
+                "快剪保留原编码，不自动转精确。精确会重新编码，适合分享和严格裁切。")
               Menu {
+                Toggle("精确模式硬件加速（H.264）", isOn: $hardware)
                 Toggle("完整检查音画", isOn: $verify)
                 Toggle("同时导出 JPG 封面", isOn: $jpg)
               } label: {
                 Label(jpg ? "选项 · JPG" : "选项", systemImage: "slider.horizontal.3")
               }.fixedSize()
               Button {
-                s.export(precise, verify, jpg)
+                s.export(precise, verify, jpg, hardware)
               } label: {
                 Label(
                   s.naming ? "正在识别名称…" : s.queue.isEmpty ? "请先勾选片段" : "导出 \(s.queue.count) 个片段",
@@ -441,7 +361,7 @@ struct MainView: View {
       if let c = s.cut { RenameSheet(s: s, name: c.name, artist: c.artist ?? "") }
     }
     .dropDestination(for: URL.self) { urls, _ in
-      guard !s.busy, s.pending.isEmpty else { return false }
+      guard !s.busy, !s.importing, !s.scanning else { return false }
       s.ask(urls)
       return true
     } isTargeted: {
@@ -450,12 +370,20 @@ struct MainView: View {
     .alert(
       "请检查", isPresented: Binding(get: { !s.problem.isEmpty }, set: { if !$0 { s.problem = "" } })
     ) {
-      Button("知道了") { s.problem = "" }
+      Button("知道了", role: .cancel) { s.problem = "" }
+      if s.problem.contains("FFmpeg") && Job.bundledTools == nil {
+        Button("选择 FFmpeg 文件夹…") {
+          s.problem = ""
+          DispatchQueue.main.async { s.chooseTools() }
+        }
+        Button("打开安装说明") {
+          if let url = URL(string: "https://github.com/qwhe/DotCut#第一次打开") {
+            NSWorkspace.shared.open(url)
+          }
+        }
+      }
     } message: {
       Text(s.problem)
-    }
-    .sheet(isPresented: Binding(get: { !s.pending.isEmpty }, set: { if !$0 { s.pending = [] } })) {
-      ImportChoice(s: s)
     }
     .onReceive(NotificationCenter.default.publisher(for: .showDotAbout)) { _ in aboutOpen = true }
     .sheet(isPresented: $aboutOpen) { AboutDotCut() }
@@ -463,15 +391,21 @@ struct MainView: View {
     .sheet(isPresented: $info) {
       VStack(alignment: .leading, spacing: 16) {
         Text("剪出想要的片段").font(.title.bold())
-        Text("导入视频后选自动分段或手动分段。自动找到的片段需要先勾选，手动剪好的片段会自动勾选。")
+        Text("导入后即可手剪，自动分段在后台运行。自动找到的片段需要先勾选，手动剪好的片段会自动勾选。")
         Text("点击或拖动时间轴定位，选 10 秒放大细节。按 F、J 标记两端，也可点「标记这里」再点「完成片段」。按住 ⌥ 拖动绿色把手可修剪。")
-        Text("智能快剪可能保留播放器隐藏的边界帧。精确导出会重新编码。导出封面和完整检查在「选项」里。")
+        Text("原码快剪可能保留播放器隐藏的边界帧。精确导出会重新编码。导出封面和完整检查在「选项」里。")
         Text("空格  播放或暂停　　F  开头　　J  结尾　　Esc  取消标记")
         Text("← →  逐帧移动　　⇧ ← →  前后 5 秒　　↑ ↓  切换片段")
         Text("回车  改名　　C  换封面　　Delete  删除片段")
         Text("⌘ Z  撤销　　⌘ E  导出勾选的片段")
         Text("悬停在封面上可查看大图。更改剪辑范围后仍保留原封面。勾选「导出封面」后会额外保存同名 JPG。")
-        Text("本机处理  ·  首选 H.264 / AAC  ·  需要 FFmpeg 和 FFprobe").foregroundStyle(faint)
+        Text(Job.bundledTools == nil ? "内置工具缺失，请重新解压完整应用" : "本机处理  ·  已内置 FFmpeg 与 ffprobe").foregroundStyle(faint)
+        if Job.bundledTools == nil {
+        Button("选择 FFmpeg 文件夹…") {
+          info = false
+          DispatchQueue.main.async { s.chooseTools() }
+        }.buttonStyle(Pill())
+        }
         Button("开始剪辑") { info = false }.buttonStyle(Pill(primary: true))
       }.lineSpacing(4).padding(30).frame(width: 500)
     }
@@ -612,7 +546,11 @@ private struct AboutDotCut: View {
         Link("MIT License", destination: project.appendingPathComponent("blob/main/LICENSE"))
           .buttonStyle(.plain)
         Text("·")
-        Text("FFmpeg")
+        Button("FFmpeg / x264 · GPL v2+") {
+          if let dir = Bundle.main.resourceURL?.appendingPathComponent("ThirdParty") {
+            NSWorkspace.shared.open(dir)
+          }
+        }.buttonStyle(.plain)
       }.font(.system(size: 11)).foregroundStyle(faint).padding(.top, 6)
     }.padding(.horizontal, 26).padding(.top, 19).padding(.bottom, 22).frame(width: 450)
       .background(

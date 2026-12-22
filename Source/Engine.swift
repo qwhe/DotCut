@@ -103,6 +103,7 @@ func fingerprint(_ url: URL) throws -> String {
 final class Job: @unchecked Sendable {
   private let lock = NSLock()
   private var proc: Process?
+  var backgroundScan = false
   private var flag = false
   var stopped: Bool { lock.withLock { flag } }
   func stop() {
@@ -111,14 +112,66 @@ final class Job: @unchecked Sendable {
       if let p = proc, p.isRunning { p.terminate() }
     }
   }
-  func run(_ exe: String, _ args: [String], chunk: ((Data) -> Void)? = nil) throws -> Data {
+  static let missingTools = "未找到可用的 FFmpeg 和 ffprobe。若已安装，请选择含两个工具的文件夹；可先手剪系统能播放的素材。"
+  static func hasTools(in dir: URL) -> Bool {
+    ["ffmpeg", "ffprobe"].allSatisfy {
+      FileManager.default.isExecutableFile(atPath: dir.appendingPathComponent($0).path)
+    }
+  }
+  static var bundledTools: URL? {
+    let dir = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers", isDirectory:true)
+    return hasTools(in:dir) ? dir : nil
+  }
+  static var toolDirectory: URL? {
+    #if WITHOUT_TOOLS
+    return nil
+    #else
+    if let dir = bundledTools { return dir }
+    var paths = [String]()
+    if let custom = UserDefaults.standard.string(forKey:"ffmpegDirectory") { paths.append(custom) }
+    // Standalone apps never search ambient PATH or package manager directories.
+    if Bundle.main.bundleURL.pathExtension == "app" {
+      return paths.map { URL(fileURLWithPath:$0,isDirectory:true) }.first { hasTools(in:$0) }
+    }
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    paths += ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin",
+      home + "/.local/bin", home + "/bin", "/usr/bin"]
+    paths += (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+    return paths.filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0, isDirectory: true) }
+      .first { hasTools(in: $0) }
+    #endif
+  }
+  static var hasTools: Bool { toolDirectory != nil }
+  func checkTools(in dir: URL) throws {
+    for exe in ["ffmpeg", "ffprobe"] {
+      _ = try run(exe, ["-version"], directory: dir)
+    }
+  }
+  func nativeDoc(_ url: URL, hash: String = "") throws -> Doc {
+    let asset = AVURLAsset(url: url)
+    let duration = asset.duration.seconds
+    guard duration.isFinite, duration > 0.15, asset.isPlayable,
+      let track = asset.tracks(withMediaType: .video).first, track.isPlayable
+    else { throw Issue("系统无法直接预览这份视频。") }
+    let fps = Double(track.nominalFrameRate)
+    let key = hash.isEmpty ? try fingerprint(url) : hash
+    return Doc(url: url, duration: duration, fps: fps.isFinite && fps > 0 ? fps : 25,
+      audio: !asset.tracks(withMediaType: .audio).isEmpty,
+      fingerprint: key, cuts: [])
+  }
+  func previewDoc(_ url: URL, _ scratch: URL) throws -> Doc {
+    if let doc = try? nativeDoc(url) { return doc }
+    var doc = try probe(url)
+    doc.previewURL = try preparePreview(doc, scratch) {}
+    return doc
+  }
+  func run(_ exe: String, _ args: [String], directory: URL? = nil,
+    chunk: ((Data) -> Void)? = nil) throws -> Data {
     let p = Process()
+    if backgroundScan { p.qualityOfService = .utility }
     let pipe = Pipe()
-    guard
-      let path = ["/opt/homebrew/bin/", "/usr/local/bin/", "/usr/bin/"].map({ $0 + exe }).first(
-        where: { FileManager.default.isExecutableFile(atPath: $0) })
-    else { throw Issue("找不到 \(exe)，请检查 FFmpeg 安装。") }
-    p.executableURL = URL(fileURLWithPath: path)
+    guard let dir = directory ?? Self.toolDirectory else { throw Issue(Self.missingTools) }
+    p.executableURL = dir.appendingPathComponent(exe)
     p.arguments = args
     p.standardOutput = pipe
     let err = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -132,7 +185,7 @@ final class Job: @unchecked Sendable {
     p.standardInput = FileHandle.nullDevice
     try lock.withLock {
       if flag { throw Issue("操作已取消") }
-      try p.run()
+      do { try p.run() } catch { throw Issue("FFmpeg 工具无法启动（\(exe)）：\(error.localizedDescription)") }
       proc = p
     }
     var result = Data()
@@ -145,7 +198,11 @@ final class Job: @unchecked Sendable {
     lock.withLock { proc = nil }
     if stopped { throw Issue("操作已取消") }
     guard p.terminationStatus == 0 else {
-      throw Issue(String((try? String(contentsOf: err, encoding: .utf8))?.suffix(450) ?? "无法处理视频"))
+      let detail = (try? String(contentsOf: err, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      if p.terminationReason == .uncaughtSignal || detail.isEmpty || detail.contains("dyld:") {
+        throw Issue("FFmpeg 工具运行失败（\(exe)）。请检查安装或重新选择工具文件夹。\n" + String(detail.suffix(320)))
+      }
+      throw Issue(String(detail.suffix(450)))
     }
     return result
   }
@@ -270,7 +327,7 @@ extension Job {
     }
   }
   func export(
-    _ doc: Doc, _ cut: Cut, _ dir: URL, precise: Bool, verify: Bool, jpg: Bool = false,
+    _ doc: Doc, _ cut: Cut, _ dir: URL, precise: Bool, verify: Bool, jpg: Bool = false, hardware: Bool = false,
     progress: @escaping (Double) -> Void = { _ in }, report: (String) -> Void
   ) throws -> URL {
     guard cut.valid, cut.b <= doc.duration + 0.001 else {
@@ -288,7 +345,14 @@ extension Job {
     let encode = precise || !cut.omit.isEmpty
     let starts = [cut.a] + cut.omit.map { $0.b }
     let stops = cut.omit.map { $0.a } + [cut.b]
-    if encode {
+    if encode && cut.omit.isEmpty {
+      // For one interval, seek once and mux directly; concat is for real splices only.
+      args += ["-ss", String(cut.a), "-threads", "3", "-i", doc.url.path,
+        "-t", String(cut.duration), "-map", "0:v:0"]
+      if doc.audio { args += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "192k"] }
+      args += ["-c:v", "libx264", "-threads", "6", "-preset", "veryfast", "-crf", "17",
+        "-pix_fmt", "yuv420p"]
+    } else if encode {
       var spec = ""
       var links = ""
       for i in starts.indices {
@@ -316,7 +380,11 @@ extension Job {
     do {
       let portion = verify ? (encode ? 0.8 : 0.24) : 0.97
       if encode {
-        report("精确导出")
+        if hardware {
+          guard let i = args.firstIndex(of: "-c:v") else { throw Issue("编码参数异常") }
+          args.replaceSubrange(i..., with: ["-c:v","h264_videotoolbox","-allow_sw","0","-q:v","80","-pix_fmt","yuv420p"])
+        }
+        report(hardware ? "精确导出 · 硬件重编码" : "精确导出 · 软件重编码")
         try withProgress(args + ["-movflags", "+faststart", temp.path], cut.duration) {
           progress($0 * portion)
         }
@@ -325,7 +393,7 @@ extension Job {
         try copyRange(doc, cut, temp) { progress($0 * portion) }
       }
       progress(portion)
-      let result = try probe(temp)
+      let result = try nativeDoc(temp, hash: doc.fingerprint)
       guard
         abs(result.duration - cut.duration)
           < (encode ? max(0.12, 2 / doc.fps) : max(0.045, 1 / doc.fps)), doc.audio == result.audio
@@ -341,11 +409,7 @@ extension Job {
       }
     } catch {
       guard !encode, !stopped else { throw error }
-      try? FileManager.default.removeItem(at: temp)
-      report("正在改用精确导出")
-      return try export(
-        doc, cut, dir, precise: true, verify: verify, jpg: jpg, progress: progress,
-        report: { report("改用精确模式 · " + $0) })
+      throw Issue("未能直接复制音画，未改用重新编码。请切换「精确」后重试。\n" + error.localizedDescription)
     }
     var n = 1
     var dst = dir.appendingPathComponent(safe + ".mp4")

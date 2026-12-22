@@ -4,7 +4,11 @@ cd "$(dirname "$0")/.."
 version=$(plutil -extract CFBundleShortVersionString raw Source/Info.plist)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 app="build/Dot Cut.app"
-codesign --verify --strict "$app"
+codesign --verify --deep --strict "$app"
+for exe in ffmpeg ffprobe; do test -x "$app/Contents/Helpers/$exe"; done
+(cd "$app/Contents/Resources/ThirdParty" && shasum -a 256 -c SHA256SUMS)
+syspolicy_check distribution "$app"
+spctl --assess --type execute --verbose=2 "$app"
 [[ $(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist") == "$version" ]]
 mkdir -p dist
 out="DotCut-$version-Mac.zip"
@@ -18,6 +22,6 @@ cp docs/banner.png "$stage/DotCut/docs/"
 (cd "$stage"; /usr/bin/zip -Xqr "$out" DotCut)
 unzip -tq "$stage/$out"
 ditto -x -k "$stage/$out" "$stage/check"
-codesign --verify --strict "$stage/check/DotCut/Dot Cut.app"
+codesign --verify --deep --strict "$stage/check/DotCut/Dot Cut.app"
 mv "$stage/$out" dist/
 (cd dist && shasum -a 256 "$out" > "$out.sha256")

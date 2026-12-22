@@ -3,6 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || { echo 'Build on an Apple Silicon Mac.' >&2; exit 1; }
 mkdir -p build
+(cd Sources && shasum -a 256 -c SHA256SUMS)
+if [[ ! -x Sources/work/ffmpeg || ! -x Sources/work/ffprobe ]]; then bash Sources/rebuild.sh; fi
 work=$(mktemp -d "$PWD/build/work.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 app="$work/Dot Cut.app"
@@ -19,4 +21,5 @@ codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
 if [[ -e "build/Dot Cut.app" ]]; then mv "build/Dot Cut.app" "$work/old.app"; fi
 mv "$app" build/
+bash embed.sh
 echo 'Built build/Dot Cut.app'

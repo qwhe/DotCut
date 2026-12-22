@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Foundation
 import Vision
@@ -113,6 +114,64 @@ struct SlateLines {
     else { return nil }
     image = result
   }
+  // Retry low-confidence, widely spaced block lettering on the flattened slate.
+  // Keep the credits separate. Require agreement across stroke widths and spacing.
+  func retryHeading() -> String? {
+    guard let data = image.dataProvider?.data else { return nil }
+    let raw = Array(data as Data)
+    let w = image.width
+    guard w == 1200, raw.count >= 184*w else { return nil }
+    var votes = [String: Int]()
+    for (radius, gap) in [(2,10),(3,30),(5,30),(6,48)] {
+      var pixels = raw
+      for y in 7..<184 {
+        for x in 96..<1104 where raw[y*w+x] == 0 {
+          outer: for dy in -radius...radius {
+            for dx in -radius...radius where dx*dx + dy*dy <= radius*radius {
+              if raw[(y+dy)*w+x+dx] > 0 {
+                pixels[y*w+x] = 255
+                break outer
+              }
+            }
+          }
+        }
+      }
+      var runs = [ClosedRange<Int>]()
+      for x in 100..<1100 where (0..<184).contains(where: {pixels[$0*w+x] == 0}) {
+        if let last = runs.last, x-last.upperBound <= 9 {
+          runs[runs.count-1] = last.lowerBound...x
+        } else { runs.append(x...x) }
+      }
+      guard (2...10).contains(runs.count) else { continue }
+      let width = max(900,80 + runs.reduce(0){ $0 + $1.count + gap })
+      var dst = [UInt8](repeating:255,count:width*230)
+      var col = 40
+      for run in runs {
+        for x in run {
+          for y in 0..<184 { dst[(y+20)*width+col] = pixels[y*w+x] }
+          col += 1
+        }
+        col += gap
+      }
+      guard let provider = CGDataProvider(data:Data(dst) as CFData),
+        let img = CGImage(width:width,height:230,bitsPerComponent:8,bitsPerPixel:8,
+          bytesPerRow:width,space:CGColorSpaceCreateDeviceGray(),bitmapInfo:[],
+          provider:provider,decode:nil,shouldInterpolate:false,intent:.defaultIntent)
+      else { continue }
+      let r = VNRecognizeTextRequest()
+      r.recognitionLanguages = ["zh-Hans"]
+      r.usesLanguageCorrection = false
+      r.recognitionLevel = .accurate
+      try? VNImageRequestHandler(cgImage:img).perform([r])
+      let parts = (r.results ?? []).sorted { $0.boundingBox.midX < $1.boundingBox.midX }
+      let text = parts.compactMap { $0.topCandidates(1).first?.string }.joined()
+        .replacingOccurrences(of:" ",with:"")
+      guard text.count == runs.count, text.rangeOfCharacter(from:.letters) != nil else { continue }
+      votes[text,default:0] += 1
+      if votes[text] == 3 { return text }
+    }
+    return nil
+  }
   func recognize() -> (String?, String?) {
     let r = VNRecognizeTextRequest()
     r.recognitionLanguages = ["zh-Hans", "en-US"]
@@ -145,6 +204,17 @@ struct SlateLines {
 extension Job {
   func jpeg(_ doc: Doc, _ at: Double, width: Int = 0) throws -> Data {
     let pos = min(max(0, at), max(0, doc.duration - 1 / doc.fps))
+    if !Self.hasTools {
+      let generator = AVAssetImageGenerator(asset: AVURLAsset(url: doc.playback))
+      generator.appliesPreferredTrackTransform = true
+      generator.requestedTimeToleranceBefore = .zero
+      generator.requestedTimeToleranceAfter = CMTime(seconds: 1 / doc.fps, preferredTimescale: 90000)
+      if width > 0 { generator.maximumSize = CGSize(width: CGFloat(width), height: CGFloat(width)) }
+      let cg = try generator.copyCGImage(at: CMTime(seconds: pos, preferredTimescale: 90000), actualTime: nil)
+      guard let jpeg = NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [:])
+      else { throw Issue("未能提取封面，请重新选择画面。") }
+      return jpeg
+    }
     var args = [
       "-v", "error", "-nostdin", "-ss", String(pos), "-threads", "3", "-i", doc.url.path, "-map",
       "0:v:0", "-frames:v", "1", "-an",
@@ -155,14 +225,133 @@ extension Job {
     guard data.count > 100, data.starts(with: [255, 216]) else { throw Issue("未能提取封面，请重新选择画面。") }
     return data
   }
+  // Left-aligned credit cards put the performer above one or two large lines.
+  private func creditCard(_ observations:[VNRecognizedTextObservation]) -> (String,String?)? {
+    let rows = observations.compactMap { o -> (CGRect,String,Float)? in
+      guard let t=o.topCandidates(1).first else { return nil }
+      return (o.boundingBox,t.string,t.confidence)
+    }
+    let titles=rows.filter {
+      $0.0.midX < 0.44 && (0.30...0.59).contains($0.0.midY)
+        && (0.095...0.22).contains($0.0.height) && $0.1.count <= 42
+    }.sorted{$0.0.midY > $1.0.midY}
+    guard let top=titles.first, titles.count <= 3, titles.contains(where:{$0.2 >= 0.5}),
+      let singer=rows.first(where:{ $0.0.midX < 0.36 && (0.055...0.094).contains($0.0.height)
+        && $0.0.midY > top.0.midY+0.08 && $0.0.midY < 0.76 }),
+      rows.contains(where:{$0.0.midY < 0.32 && $0.0.height < 0.055 &&
+        $0.1.range(of:"原唱|作曲|作词|编曲|演唱|编舞|混音|制作人",options:.regularExpression) != nil})
+    else {return nil}
+    let name=titles.map{$0.1}.joined()
+    guard name.count >= 2, name.rangeOfCharacter(from:.letters) != nil else {return nil}
+    return (name,singer.1)
+  }
+  // For a large, stylized central headline, re-read the lettering separately
+  // from the small credit below. Never relax confidence for ordinary subtitles.
+  // Long calligraphic lines can have a slanted baseline. Prefer the corrected
+  // reading only when it agrees across scales and matches a printed romanization.
+  private func checkRomanization(_ im:CGImage,_ text:String) -> String {
+    guard text.count>=5,text.allSatisfy({!$0.isASCII}) else {return text}
+    var alternatives=[String]()
+    for scale in [1.0,0.70] {
+      guard let ctx=CGContext(data:nil,width:1600,height:900,bitsPerComponent:8,bytesPerRow:1600,
+        space:CGColorSpaceCreateDeviceGray(),bitmapInfo:0) else {return text}
+      ctx.translateBy(x:800,y:450)
+      ctx.rotate(by:7*CGFloat.pi/180)
+      ctx.draw(im,in:CGRect(x:-800,y:-450*scale,width:1600,height:900*scale))
+      guard let rotated=ctx.makeImage() else {return text}
+      let r=VNRecognizeTextRequest()
+      r.recognitionLanguages=["zh-Hans","en-US"]
+      r.usesLanguageCorrection=true
+      guard (try? VNImageRequestHandler(cgImage:rotated).perform([r])) != nil,
+        let alt=r.results?.first?.topCandidates(1).first?.string,alt.count==text.count,alt != text
+      else {return text}
+      alternatives.append(alt)
+    }
+    guard let alt=alternatives.first, alternatives.last==alt,
+      let crop=im.cropping(to:CGRect(x:im.width/20,y:im.height/45,width:im.width*9/10,height:im.height*43/45)) else {return text}
+    let r=VNRecognizeTextRequest()
+    r.recognitionLanguages=["zh-Hans","en-US"]
+    r.usesLanguageCorrection=true
+    guard (try? VNImageRequestHandler(cgImage:crop).perform([r])) != nil else {return text}
+    func spell(_ s:String)->String {
+      (s.applyingTransform(.mandarinToLatin,reverse:false) ?? s)
+        .folding(options:.diacriticInsensitive,locale:Locale(identifier:"en_US"))
+        .uppercased().filter{$0.isASCII && $0.isLetter}
+    }
+    let first=spell(text),second=spell(alt)
+    for row in r.results ?? [] {
+      let part=(row.topCandidates(1).first?.string ?? "").uppercased().filter{$0.isASCII && $0.isLetter}
+      if part.count >= 5 && second.contains(part) && !first.contains(part) {return alt}
+    }
+    return text
+  }
+  private func poster(_ jpg:Data,_ observations:[VNRecognizedTextObservation]) -> (String,String?)? {
+    let rows=observations.compactMap { o -> (CGRect,String,Float)? in
+      guard let t=o.topCandidates(1).first else {return nil}
+      return (o.boundingBox,t.string,t.confidence)
+    }
+    guard let head=rows.first(where:{ abs($0.0.midX-0.5)<0.17 && (0.43...0.64).contains($0.0.midY)
+      && (0.20...0.5).contains($0.0.height) }),
+      let artist=rows.filter({ abs($0.0.midX-0.5)<0.30 && (0.30...0.43).contains($0.0.midY)
+        && (0.032...0.085).contains($0.0.height) && $0.2>=0.3 }).max(by:{$0.0.height<$1.0.height}),
+      let source=CGImageSourceCreateWithData(jpg as CFData,nil),
+      let im=CGImageSourceCreateImageAtIndex(source,0,nil) else {return nil}
+    let latin=head.1.filter{$0.isASCII && $0.isLetter}.count >= 3
+    let areas:[CGRect] = latin
+      ? [CGRect(x:0,y:190,width:1600,height:520),CGRect(x:160,y:190,width:1280,height:520),CGRect(x:160,y:160,width:1280,height:550)]
+      : [CGRect(x:160,y:160,width:1280,height:550),CGRect(x:80,y:140,width:1440,height:620)]
+    var votes=[String:Int]()
+    var team=artist.1
+    for area in areas {
+      guard let crop=im.cropping(to:area.applying(CGAffineTransform(scaleX:CGFloat(im.width)/1600,y:CGFloat(im.height)/900))) else {continue}
+      let r=VNRecognizeTextRequest()
+      r.recognitionLanguages=latin ? ["en-US"]:["zh-Hans","en-US"]
+      r.usesLanguageCorrection = !latin
+      r.recognitionLevel = .accurate
+      guard (try? VNImageRequestHandler(cgImage:crop).perform([r])) != nil else {continue}
+      let lines=r.results ?? []
+      if !latin,artist.2 < 0.5,let better=lines.first(where:{(0.046...0.11).contains($0.boundingBox.height)})?.topCandidates(1).first,better.confidence>=0.5 {team=better.string}
+      guard let t=lines.filter({$0.boundingBox.height>0.2}).max(by:{$0.boundingBox.height<$1.boundingBox.height})?.topCandidates(1).first,
+        (2...46).contains(t.string.count),t.string.rangeOfCharacter(from:.letters) != nil else {continue}
+      votes[t.string,default:0]+=1
+      if votes[t.string] == 2 || (!latin && (t.confidence>=0.9 || t.string == head.1)) {
+        return (latin ? t.string : checkRomanization(im,t.string),team)
+      }
+    }
+    return nil
+  }
+  func titleOnly(_ doc:Doc,_ clip:Cut,frame:Double?,progress:(String)->Void)throws -> (String,String?)? {
+    guard !stopped,try fingerprint(doc.url)==doc.fingerprint else {return nil}
+    if let frame {
+      progress("正在识别当前画面…")
+      let b=try jpeg(doc,frame,width:1600)
+      let t=readTitle(b,dark:false,slate:false)
+      if let name=t.0 {return (name,t.1)}
+      let isolated=SlateLines(b)?.recognize()
+      if let name=isolated?.0,let team=isolated?.1 {return (name,team)}
+      return nil
+    }
+    let windows=[(clip.a,min(clip.b,clip.a+9)),(max(0,clip.a-6),clip.a),(clip.a+9,min(clip.b,clip.a+18))]
+    for (i,pair) in windows.enumerated() where pair.1-pair.0>0.15 {
+      if stopped {return nil}
+      progress(["正在识别片头…","正在检查开头前 6 秒…","正在检查后续标题卡…"][i])
+      var local=clip
+      local.a=pair.0
+      local.b=pair.1
+      let p=try pickCover(doc,local)
+      if let title=p.name {return (title,p.artist)}
+    }
+    return nil
+  }
   private func readTitle(_ jpg: Data, dark: Bool, slate: Bool) -> (String?, String?) {
-    let isolated = slate ? SlateLines(jpg)?.recognize() : nil
+    let flattened = slate ? SlateLines(jpg) : nil
+    let isolated = flattened?.recognize()
     if let isolated, isolated.0 != nil && isolated.1 != nil { return isolated }
     let r = VNRecognizeTextRequest()
     r.recognitionLanguages = ["zh-Hans", "en-US"]
     r.usesLanguageCorrection = false
     r.recognitionLevel = .accurate
-    r.minimumTextHeight = 0.021
+    r.minimumTextHeight = 0.012
     guard (try? VNImageRequestHandler(data: jpg, options: [:]).perform([r])) != nil else {
       return isolated ?? (nil, nil)
     }
@@ -184,10 +373,11 @@ extension Job {
       let team = lines.filter { abs($0.0.midX - 0.5) < 0.08 && abs($0.0.midY - 0.37) < 0.032 }.max {
         $0.0.height < $1.0.height
       }
-      return (isolated?.0 ?? (name.isEmpty ? nil : name), isolated?.1 ?? team?.1)
+      return (isolated?.0 ?? (name.isEmpty ? flattened?.retryHeading() : name), isolated?.1 ?? team?.1)
     }
+    if let credit=creditCard(r.results ?? []) {return credit}
     let titles = lines.filter { $0.0.height > 0.065 && $0.0.midY > 0.4 && $0.0.midY < 0.81 }
-    guard let title = titles.max(by: { $0.0.height < $1.0.height }) else { return (nil, nil) }
+    guard let title = titles.max(by: { $0.0.height < $1.0.height }) else { return poster(jpg,r.results ?? []) ?? (nil,nil) }
     let performers = lines.filter { box, _ in
       box.midY < title.0.midY - 0.05 && box.midY > 0.30 && box.height >= 0.025
         && box.height < title.0.height && (dark || abs(box.midX - 0.5) < 0.16)
@@ -209,6 +399,9 @@ extension Job {
       jpeg: try jpeg(d, t, width: 1280))
   }
   func pickCover(_ d: Doc, _ c: Cut) throws -> CoverPick {
+    if !Self.hasTools {
+      return CoverPick(time: c.a, name: nil, artist: nil, source: nil, jpeg: try jpeg(d, c.a, width: 1280))
+    }
     let span = min(9, c.b - c.a)
     let bytes = try run(
       "ffmpeg",
